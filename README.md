@@ -129,3 +129,5 @@ Then access the app at `http://localhost:3000`.
 | Win | First player to close all targets **and** have the lowest score wins |
 
 Each player has 3 darts per turn. Tap a target, select Single / Double / Triple, tap **Throw**. When finished, tap **End Turn**.
+
+The current-turn player can use **Kick Player** in place of **Miss** to remove themselves from the game. If only one player remains, they win by default.

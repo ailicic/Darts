@@ -144,6 +144,92 @@ describe('POST /api/games/:gameId/end-turn', () => {
   });
 });
 
+// ── POST /api/games/:gameId/kick ──────────────────────────────────────────
+
+describe('POST /api/games/:gameId/kick', () => {
+  test('removes the current player and advances to the next player', async () => {
+    const { gameId, players } = await createGame(['Alice', 'Bob', 'Charlie']);
+    await request(app)
+      .post(`/api/games/${gameId}/throw`)
+      .send({ playerId: players[0].id, target: 20, multiplier: 1 });
+
+    const res = await request(app)
+      .post(`/api/games/${gameId}/kick`)
+      .send({ playerId: players[0].id });
+
+    expect(res.status).toBe(200);
+    expect(res.body.players.map((p) => p.name)).toEqual(['Bob', 'Charlie']);
+    expect(res.body.currentPlayerId).toBe(players[1].id);
+    expect(res.body.dartsThrown).toBe(0);
+    expect(res.body.currentTurnThrows).toHaveLength(0);
+    expect(games[gameId].claimedPlayerIds.has(players[0].id)).toBe(false);
+  });
+
+  test('awards the remaining player a win when they are the only player left', async () => {
+    const { gameId, players } = await createGame(['Alice', 'Bob']);
+    const res = await request(app)
+      .post(`/api/games/${gameId}/kick`)
+      .send({ playerId: players[0].id });
+
+    expect(res.status).toBe(200);
+    expect(res.body.players.map((p) => p.name)).toEqual(['Bob']);
+    expect(res.body.currentPlayerId).toBe(players[1].id);
+    expect(res.body.gameOver).toBe(true);
+    expect(res.body.winnerId).toBe(players[1].id);
+    const savedResult = db.saveResult.mock.calls[db.saveResult.mock.calls.length - 1];
+    expect(savedResult[0]).toEqual(['Bob']);
+    expect(savedResult[1]).toBe('Bob');
+  });
+
+  test('only allows the current player to be kicked', async () => {
+    const { gameId, players } = await createGame();
+    const res = await request(app)
+      .post(`/api/games/${gameId}/kick`)
+      .send({ playerId: players[1].id });
+
+    expect(res.status).toBe(403);
+    expect(res.body.players).toBeUndefined();
+    expect(games[gameId].players).toHaveLength(2);
+  });
+
+  test('undo restores the correct players after a player was removed', async () => {
+    const { gameId, players } = await createGame(['Alice', 'Bob', 'Charlie']);
+    await request(app)
+      .post(`/api/games/${gameId}/throw`)
+      .send({ playerId: players[0].id, target: 20, multiplier: 1 });
+    await request(app)
+      .post(`/api/games/${gameId}/end-turn`)
+      .send({ playerId: players[0].id });
+    await request(app)
+      .post(`/api/games/${gameId}/throw`)
+      .send({ playerId: players[1].id, target: 20, multiplier: 1 });
+    await request(app)
+      .post(`/api/games/${gameId}/end-turn`)
+      .send({ playerId: players[1].id });
+    await request(app)
+      .post(`/api/games/${gameId}/end-turn`)
+      .send({ playerId: players[2].id });
+    await request(app)
+      .post(`/api/games/${gameId}/throw`)
+      .send({ playerId: players[0].id, target: 19, multiplier: 1 });
+    await request(app)
+      .post(`/api/games/${gameId}/end-turn`)
+      .send({ playerId: players[0].id });
+    await request(app)
+      .post(`/api/games/${gameId}/kick`)
+      .send({ playerId: players[1].id });
+
+    const res = await request(app)
+      .post(`/api/games/${gameId}/undo-turn`)
+      .send({});
+
+    expect(res.status).toBe(200);
+    expect(res.body.currentPlayerId).toBe(players[0].id);
+    expect(res.body.players.find((p) => p.id === players[1].id)).toBeUndefined();
+    expect(res.body.players.find((p) => p.id === players[2].id).marks[20]).toBe(0);
+  });
+});
+
 // ── GET /api/games/:gameId/join-qr ─────────────────────────────────────────
 
 describe('GET /api/games/:gameId/join-qr', () => {

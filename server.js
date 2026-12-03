@@ -93,6 +93,38 @@ function computePlacements(players, winnerId, gameMode) {
   return [winner, ...others].map((p, i) => ({ name: p.name, rank: i + 1 }));
 }
 
+function getWinCondition(players, gameMode) {
+  if (gameMode === GAME_MODES.CRICKET) return checkWinConditionCricket(players);
+  if (gameMode === GAME_MODES.X501 || gameMode === GAME_MODES.X301) {
+    return checkWinConditionX01(players);
+  }
+  if (gameMode === GAME_MODES.ATW) return checkWinConditionATW(players);
+  return checkWinCondition(players);
+}
+
+async function recordGameWin(game, winnerId, gameMode) {
+  const winner = game.players.find((p) => p.id === winnerId);
+  if (!winner) return;
+
+  const now = new Date().toISOString();
+  const placements = computePlacements(game.players, winnerId, gameMode);
+  const finalPlacements = game.players.length >= 3 ? placements : null;
+
+  await saveWin(winner.name, now);
+  await saveResult(game.players.map((p) => p.name), winner.name, gameMode, finalPlacements, now);
+
+  wins.push({ playerName: winner.name, date: now });
+  results.push({
+    players: game.players.map((p) => p.name),
+    winner: winner.name,
+    gameMode,
+    placements: finalPlacements,
+    date: now,
+  });
+
+  gameWinsTotal.labels(winner.name).inc();
+}
+
 // ── REST API ──────────────────────────────────────────────────────────────────
 
 app.post('/api/games', (req, res) => {
@@ -217,45 +249,12 @@ app.post('/api/games/:gameId/throw', async (req, res) => {
 
   dartsThrown.inc();
 
-  // Select appropriate win-condition check
-  let winCheck;
-  if (mode === GAME_MODES.CRICKET) {
-    winCheck = checkWinConditionCricket(game.players);
-  } else if (isX01) {
-    winCheck = checkWinConditionX01(game.players);
-  } else if (isATW) {
-    winCheck = checkWinConditionATW(game.players);
-  } else {
-    winCheck = checkWinCondition(game.players);
-  }
+  const winCheck = getWinCondition(game.players, mode);
 
   if (winCheck.gameOver) {
     game.gameOver = true;
     game.winnerId = winCheck.winnerId;
-    const winner = game.players.find((p) => p.id === winCheck.winnerId);
-    if (winner) {
-      const now = new Date().toISOString();
-      const placements = computePlacements(game.players, winCheck.winnerId, mode);
-
-      // Only award placement points for 3+ player games
-      const finalPlacements = game.players.length >= 3 ? placements : null;
-
-      // Save to DB
-      await saveWin(winner.name, now);
-      await saveResult(game.players.map((p) => p.name), winner.name, mode, finalPlacements, now);
-
-      // Update in-memory cache
-      wins.push({ playerName: winner.name, date: now });
-      results.push({
-        players: game.players.map((p) => p.name),
-        winner: winner.name,
-        gameMode: mode,
-        placements: finalPlacements,
-        date: now,
-      });
-
-      gameWinsTotal.labels(winner.name).inc();
-    }
+    await recordGameWin(game, winCheck.winnerId, mode);
     activeGames.set(Math.max(0, Object.keys(games).length - 1));
   }
 
@@ -289,6 +288,41 @@ app.post('/api/games/:gameId/end-turn', (req, res) => {
   return res.json(gameState(game));
 });
 
+app.post('/api/games/:gameId/kick', async (req, res) => {
+  const game = games[req.params.gameId];
+  if (!game) return res.status(404).json({ error: 'Game not found.' });
+  if (game.gameOver) return res.status(409).json({ error: 'Game is already over.' });
+
+  const { playerId } = req.body;
+  const currentPlayer = game.players[game.currentPlayerIndex];
+  if (!currentPlayer || currentPlayer.id !== playerId) {
+    return res.status(403).json({ error: 'Only the current player can be kicked.' });
+  }
+
+  const removedIndex = game.currentPlayerIndex;
+  game.players.splice(removedIndex, 1);
+  game.claimedPlayerIds.delete(playerId);
+  activePlayers.dec();
+
+  game.currentPlayerIndex %= game.players.length;
+  game.dartsThrown = 0;
+  game.currentTurnThrows = [];
+
+  const mode = game.gameMode || GAME_MODES.CUT_THROAT;
+  const winCheck = game.players.length === 1
+    ? { gameOver: true, winnerId: game.players[0].id }
+    : getWinCondition(game.players, mode);
+  if (winCheck.gameOver) {
+    game.gameOver = true;
+    game.winnerId = winCheck.winnerId;
+    await recordGameWin(game, winCheck.winnerId, mode);
+    activeGames.set(Math.max(0, Object.keys(games).length - 1));
+  }
+
+  io.to(game.id).emit('gameUpdate', gameState(game));
+  return res.json(gameState(game));
+});
+
 app.post('/api/games/:gameId/bounce', (req, res) => {
   const game = games[req.params.gameId];
   if (!game) return res.status(404).json({ error: 'Game not found.' });
@@ -306,11 +340,13 @@ app.post('/api/games/:gameId/bounce', (req, res) => {
   }
 
   const lastThrow = game.currentTurnThrows.pop();
-  lastThrow.snapshot.forEach((saved, idx) => {
-    game.players[idx].marks = { ...saved.marks };
-    game.players[idx].score = saved.score;
+  lastThrow.snapshot.forEach((saved) => {
+    const player = game.players.find((p) => p.id === saved.id);
+    if (!player) return;
+    player.marks = { ...saved.marks };
+    player.score = saved.score;
     if (saved.targetIndex !== undefined) {
-      game.players[idx].targetIndex = saved.targetIndex;
+      player.targetIndex = saved.targetIndex;
     }
   });
   game.dartsThrown -= 1;
@@ -338,11 +374,13 @@ app.post('/api/games/:gameId/undo-turn', (req, res) => {
 
   // Restore player states from the snapshot of the first throw of that turn
   if (lastTurn.throws.length > 0 && lastTurn.throws[0].snapshot) {
-    lastTurn.throws[0].snapshot.forEach((saved, idx) => {
-      game.players[idx].marks = { ...saved.marks };
-      game.players[idx].score = saved.score;
+    lastTurn.throws[0].snapshot.forEach((saved) => {
+      const player = game.players.find((p) => p.id === saved.id);
+      if (!player) return;
+      player.marks = { ...saved.marks };
+      player.score = saved.score;
       if (saved.targetIndex !== undefined) {
-        game.players[idx].targetIndex = saved.targetIndex;
+        player.targetIndex = saved.targetIndex;
       }
     });
   }
