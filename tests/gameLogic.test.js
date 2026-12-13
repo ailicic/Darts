@@ -16,6 +16,9 @@ const {
   createPlayerATW,
   processThrowATW,
   checkWinConditionATW,
+  MODE_HANDLERS,
+  getModeHandler,
+  computeStats,
 } = require('../gameLogic');
 
 describe('TARGETS constant', () => {
@@ -315,6 +318,13 @@ describe('processThrowX01 – normal scoring', () => {
 });
 
 describe('processThrowX01 – bust rules', () => {
+  test('busts when leaving exactly 1 (cannot finish on a double)', () => {
+    const p = createPlayerX01('1', 'A', 21);
+    const result = processThrowX01([p], 0, 20, 1);
+    expect(result.busted).toBe(true);
+    expect(p.score).toBe(21);
+  });
+
   test('busts when score would go below 0', () => {
     const p = createPlayerX01('1', 'A', 10);
     const result = processThrowX01([p], 0, 20, 1); // would score -10
@@ -423,5 +433,97 @@ describe('checkWinConditionATW', () => {
     const p2 = createPlayerATW('2', 'B');
     p1.targetIndex = ATW_TARGETS.length; // all done
     expect(checkWinConditionATW([p1, p2])).toEqual({ gameOver: true, winnerId: '1' });
+  });
+});
+
+// ── Mode registry ───────────────────────────────────────────────────────────
+
+describe('getModeHandler', () => {
+  test('has a handler for every game mode', () => {
+    Object.values(GAME_MODES).forEach((mode) => {
+      expect(MODE_HANDLERS[mode]).toBeDefined();
+    });
+  });
+
+  test('falls back to cut throat for unknown modes', () => {
+    expect(getModeHandler('nope')).toBe(MODE_HANDLERS[GAME_MODES.CUT_THROAT]);
+  });
+
+  test('creates x01 players with the right starting score', () => {
+    expect(getModeHandler('501').createPlayer('a', 'A').score).toBe(501);
+    expect(getModeHandler('301').createPlayer('a', 'A').score).toBe(301);
+  });
+});
+
+// ── computeStats ────────────────────────────────────────────────────────────
+
+describe('computeStats', () => {
+  const throwOf = (result) => ({ result });
+
+  test('returns zeroed stats before any dart is thrown', () => {
+    const players = [createPlayer('a', 'A'), createPlayer('b', 'B')];
+    const stats = computeStats({
+      gameMode: 'cutThroat', players, turnHistory: [], currentTurnThrows: [], currentPlayerIndex: 0,
+    });
+    expect(stats).toEqual({ a: { darts: 0, mpr: 0 }, b: { darts: 0, mpr: 0 } });
+  });
+
+  test('x01: 3-dart average, busted turns count darts but no points', () => {
+    const players = [createPlayerX01('a', 'A', 501), createPlayerX01('b', 'B', 501)];
+    const stats = computeStats({
+      gameMode: '501',
+      players,
+      turnHistory: [
+        { playerId: 'a', throws: [throwOf({ pointsScored: 60 }), throwOf({ pointsScored: 60 }), throwOf({ pointsScored: 20 })] },
+        { playerId: 'b', throws: [throwOf({ pointsScored: 20 }), throwOf({ pointsScored: 0, busted: true })] },
+      ],
+      currentTurnThrows: [throwOf({ pointsScored: 40 })],
+      currentPlayerIndex: 0,
+    });
+    // A: (60+60+20+40) / 4 darts * 3 = 135
+    expect(stats.a).toEqual({ darts: 4, avg3: 135 });
+    // B: busted turn → 0 points over 2 darts
+    expect(stats.b).toEqual({ darts: 2, avg3: 0 });
+  });
+
+  test('cricket modes: marks per round', () => {
+    const players = [createPlayer('a', 'A'), createPlayer('b', 'B')];
+    const stats = computeStats({
+      gameMode: 'cricket',
+      players,
+      turnHistory: [
+        { playerId: 'a', throws: [throwOf({ marksAdded: 3 }), throwOf({ marksAdded: 1 }), throwOf({ marksAdded: 0, miss: true })] },
+      ],
+      currentTurnThrows: [],
+      currentPlayerIndex: 1,
+    });
+    expect(stats.a).toEqual({ darts: 3, mpr: 4 });
+    expect(stats.b).toEqual({ darts: 0, mpr: 0 });
+  });
+
+  test('atw: hit rate percentage', () => {
+    const players = [createPlayerATW('a', 'A')];
+    const stats = computeStats({
+      gameMode: 'atw',
+      players,
+      turnHistory: [
+        { playerId: 'a', throws: [throwOf({ hit: true }), throwOf({ hit: false, miss: true }), throwOf({ hit: true })] },
+      ],
+      currentTurnThrows: [],
+      currentPlayerIndex: 0,
+    });
+    expect(stats.a).toEqual({ darts: 3, hitRate: 67 });
+  });
+
+  test('ignores turns of players that were kicked', () => {
+    const players = [createPlayer('a', 'A')];
+    const stats = computeStats({
+      gameMode: 'cutThroat',
+      players,
+      turnHistory: [{ playerId: 'gone', throws: [throwOf({ marksAdded: 3 })] }],
+      currentTurnThrows: [],
+      currentPlayerIndex: 0,
+    });
+    expect(Object.keys(stats)).toEqual(['a']);
   });
 });

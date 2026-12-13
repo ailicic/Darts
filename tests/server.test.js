@@ -8,7 +8,7 @@ jest.mock('../db', () => ({
 
 const request = require('supertest');
 const db = require('../db');
-const { app, server, games } = require('../server');
+const { app, server, games, cleanupGames } = require('../server');
 
 afterAll((done) => {
   server.close(done);
@@ -607,5 +607,108 @@ describe('POST /api/games with gameMode=atw', () => {
       null,
       expect.any(String)
     );
+  });
+});
+
+// ── x01 bust voids the whole turn ──────────────────────────────────────────
+
+describe('x01 bust', () => {
+  async function throwDart(gameId, playerId, target, multiplier) {
+    return request(app).post(`/api/games/${gameId}/throw`).send({ playerId, target, multiplier });
+  }
+
+  test('restores the score from the start of the turn and ends the turn', async () => {
+    const { gameId, players } = await createGameMode(['A', 'B'], '301');
+    games[gameId].players[0].score = 50;
+
+    await throwDart(gameId, players[0].id, 20, 1); // 30 left
+    const res = await throwDart(gameId, players[0].id, 20, 2); // 40 > 30 → bust
+
+    expect(res.status).toBe(200);
+    expect(res.body.players[0].score).toBe(50);
+    expect(res.body.dartsThrown).toBe(3);
+
+    const third = await throwDart(gameId, players[0].id, 1, 1);
+    expect(third.status).toBe(409);
+  });
+
+  test('bounce after a bust undoes the busting dart', async () => {
+    const { gameId, players } = await createGameMode(['A', 'B'], '301');
+    games[gameId].players[0].score = 50;
+
+    await throwDart(gameId, players[0].id, 20, 1);
+    await throwDart(gameId, players[0].id, 20, 2);
+    const res = await request(app)
+      .post(`/api/games/${gameId}/bounce`)
+      .send({ playerId: players[0].id });
+
+    expect(res.body.players[0].score).toBe(30);
+    expect(res.body.dartsThrown).toBe(1);
+  });
+});
+
+// ── Persistence failures ───────────────────────────────────────────────────
+
+describe('database failure on game end', () => {
+  test('game still finishes and the request succeeds', async () => {
+    const { gameId, players } = await createGameMode(['A', 'B'], '301');
+    games[gameId].players[0].score = 40;
+    db.saveWin.mockRejectedValueOnce(new Error('db down'));
+    const errSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+    const res = await request(app)
+      .post(`/api/games/${gameId}/throw`)
+      .send({ playerId: players[0].id, target: 20, multiplier: 2 });
+
+    expect(res.status).toBe(200);
+    expect(res.body.gameOver).toBe(true);
+    expect(errSpy).toHaveBeenCalled();
+    errSpy.mockRestore();
+  });
+});
+
+// ── Rematch idempotency ────────────────────────────────────────────────────
+
+describe('reset is idempotent', () => {
+  test('two devices requesting a rematch get the same new game', async () => {
+    const { gameId } = await createGame(['Alice', 'Bob']);
+    const first = await request(app).post(`/api/games/${gameId}/reset`);
+    const second = await request(app).post(`/api/games/${gameId}/reset`);
+    expect(second.body.gameId).toBe(first.body.gameId);
+  });
+});
+
+// ── Cleanup of old games ───────────────────────────────────────────────────
+
+describe('cleanupGames', () => {
+  test('removes finished games after an hour and idle games after 12h', async () => {
+    const { gameId: fresh } = await createGame();
+    const { gameId: finished } = await createGame();
+    const { gameId: idle } = await createGame();
+    const now = Date.now();
+
+    games[finished].gameOver = true;
+    games[finished].lastActivityAt = now - 2 * 60 * 60 * 1000;
+    games[idle].lastActivityAt = now - 13 * 60 * 60 * 1000;
+
+    cleanupGames(now);
+
+    expect(games[fresh]).toBeDefined();
+    expect(games[finished]).toBeUndefined();
+    expect(games[idle]).toBeUndefined();
+  });
+});
+
+// ── Stats in game state ────────────────────────────────────────────────────
+
+describe('game state stats', () => {
+  test('includes per-player stats updated after each throw', async () => {
+    const { gameId, players } = await createGame(['Alice', 'Bob']);
+    const res = await request(app)
+      .post(`/api/games/${gameId}/throw`)
+      .send({ playerId: players[0].id, target: 20, multiplier: 3 });
+
+    expect(res.body.stats[players[0].id]).toEqual({ darts: 1, mpr: 9 });
+    expect(res.body.stats[players[1].id]).toEqual({ darts: 0, mpr: 0 });
   });
 });

@@ -3,13 +3,20 @@ services:
     image: postgres:16-alpine
     container_name: darts-postgres
     ports:
-      - "5432:5432"
+      # Bound to localhost only, so `npm run dev` on the host can reach it
+      # without exposing the database to the network.
+      - "127.0.0.1:5432:5432"
     environment:
       - POSTGRES_USER=darts
-      - POSTGRES_PASSWORD=darts123
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-darts123}
       - POSTGRES_DB=darts
     volumes:
       - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U darts -d darts"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     restart: unless-stopped
 
   darts:
@@ -20,9 +27,10 @@ services:
       - "3000:3000"
     environment:
       - PORT=3000
-      - DATABASE_URL=postgresql://darts:darts123@postgres:5432/darts
+      - DATABASE_URL=postgresql://darts:${POSTGRES_PASSWORD:-darts123}@postgres:5432/darts
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
     volumes:
       - darts-data:/data
     restart: unless-stopped
@@ -66,7 +74,7 @@ services:
     ports:
       - "3001:3000"
     environment:
-      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
       - GF_USERS_ALLOW_SIGN_UP=false
       - GF_INSTALL_PLUGINS=
     volumes:

@@ -19,12 +19,7 @@ const APP_VERSION = (() => {
   }
 })();
 
-const { createPlayer, processThrow, checkWinCondition, TARGETS, isClosed,
-        GAME_MODES, X01_TARGETS, ATW_TARGETS,
-        createPlayerX01, processThrowX01, checkWinConditionX01,
-        processThrowCricket, checkWinConditionCricket,
-        createPlayerATW, processThrowATW, checkWinConditionATW,
-      } = require('./gameLogic');
+const { GAME_MODES, getModeHandler, computeStats } = require('./gameLogic');
 const {
   httpRequestDuration,
   httpRequestTotal,
@@ -93,13 +88,87 @@ function computePlacements(players, winnerId, gameMode) {
   return [winner, ...others].map((p, i) => ({ name: p.name, rank: i + 1 }));
 }
 
-function getWinCondition(players, gameMode) {
-  if (gameMode === GAME_MODES.CRICKET) return checkWinConditionCricket(players);
-  if (gameMode === GAME_MODES.X501 || gameMode === GAME_MODES.X301) {
-    return checkWinConditionX01(players);
-  }
-  if (gameMode === GAME_MODES.ATW) return checkWinConditionATW(players);
-  return checkWinCondition(players);
+function isX01Mode(gameMode) {
+  return gameMode === GAME_MODES.X501 || gameMode === GAME_MODES.X301;
+}
+
+// ── Helper: build a fresh in-memory game ─────────────────────────────────────
+function createGame(playerNames, gameMode) {
+  const handler = getModeHandler(gameMode);
+  const game = {
+    id: uuidv4(),
+    gameMode,
+    players: playerNames.map((name) => handler.createPlayer(uuidv4(), name)),
+    currentPlayerIndex: 0,
+    dartsThrown: 0,
+    turnHistory: [],
+    currentTurnThrows: [],
+    claimedPlayerIds: new Set(),
+    gameOver: false,
+    winnerId: null,
+    rematchId: null,
+    createdAt: Date.now(),
+    lastActivityAt: Date.now(),
+  };
+  games[game.id] = game;
+  updateGauges();
+  return game;
+}
+
+// ── Helper: restore player state from a throw snapshot ──────────────────────
+function restoreSnapshot(game, snapshot) {
+  snapshot.forEach((saved) => {
+    const player = game.players.find((p) => p.id === saved.id);
+    if (!player) return;
+    player.marks = { ...saved.marks };
+    player.score = saved.score;
+    if (saved.targetIndex !== undefined) {
+      player.targetIndex = saved.targetIndex;
+    }
+  });
+}
+
+// ── Helper: keep Prometheus gauges in sync with the game store ──────────────
+function updateGauges() {
+  const live = Object.values(games).filter((g) => !g.gameOver);
+  activeGames.set(live.length);
+  activePlayers.set(live.reduce((sum, g) => sum + g.players.length, 0));
+}
+
+// ── Helper: broadcast the new state to the room and reply ───────────────────
+function sendUpdate(game, res) {
+  game.lastActivityAt = Date.now();
+  const state = gameState(game);
+  io.to(game.id).emit('gameUpdate', state);
+  return res.json(state);
+}
+
+// ── Game cleanup: drop finished / abandoned games from memory ───────────────
+const FINISHED_GAME_TTL_MS = 60 * 60 * 1000;      // 1h after last activity
+const IDLE_GAME_TTL_MS = 12 * 60 * 60 * 1000;     // 12h without activity
+
+function cleanupGames(now = Date.now()) {
+  let removed = 0;
+  Object.values(games).forEach((g) => {
+    const idle = now - (g.lastActivityAt || g.createdAt);
+    const done = g.gameOver || g.rematchId;
+    if ((done && idle > FINISHED_GAME_TTL_MS) || idle > IDLE_GAME_TTL_MS) {
+      delete games[g.id];
+      removed += 1;
+    }
+  });
+  if (removed) updateGauges();
+  return removed;
+}
+
+const cleanupTimer = setInterval(cleanupGames, 10 * 60 * 1000);
+cleanupTimer.unref();
+
+async function finishGame(game, winnerId) {
+  game.gameOver = true;
+  game.winnerId = winnerId;
+  updateGauges();
+  await recordGameWin(game, winnerId, game.gameMode);
 }
 
 async function recordGameWin(game, winnerId, gameMode) {
@@ -110,8 +179,14 @@ async function recordGameWin(game, winnerId, gameMode) {
   const placements = computePlacements(game.players, winnerId, gameMode);
   const finalPlacements = game.players.length >= 3 ? placements : null;
 
-  await saveWin(winner.name, now);
-  await saveResult(game.players.map((p) => p.name), winner.name, gameMode, finalPlacements, now);
+  // A database outage must not break the game for the players: log and
+  // keep the result in memory so the scoreboard still shows it.
+  try {
+    await saveWin(winner.name, now);
+    await saveResult(game.players.map((p) => p.name), winner.name, gameMode, finalPlacements, now);
+  } catch (err) {
+    console.error('Failed to persist game result:', err.message);
+  }
 
   wins.push({ playerName: winner.name, date: now });
   results.push({
@@ -145,39 +220,11 @@ app.post('/api/games', (req, res) => {
     return res.status(400).json({ error: 'At least 2 valid player names are required.' });
   }
 
-  const gameId = uuidv4();
-  let players;
-  if (gameMode === GAME_MODES.X501) {
-    players = sanitized.map((name) => createPlayerX01(uuidv4(), name, 501));
-  } else if (gameMode === GAME_MODES.X301) {
-    players = sanitized.map((name) => createPlayerX01(uuidv4(), name, 301));
-  } else if (gameMode === GAME_MODES.ATW) {
-    players = sanitized.map((name) => createPlayerATW(uuidv4(), name));
-  } else {
-    // cutThroat and cricket share the same player structure
-    players = sanitized.map((name) => createPlayer(uuidv4(), name));
-  }
-
-  games[gameId] = {
-    id: gameId,
-    gameMode,
-    players,
-    currentPlayerIndex: 0,
-    dartsThrown: 0,
-    turnHistory: [],
-    currentTurnThrows: [],
-    claimedPlayerIds: new Set(),
-    gameOver: false,
-    winnerId: null,
-    createdAt: Date.now(),
-  };
-
-  activeGames.set(Object.keys(games).length);
-  activePlayers.set(players.length);
+  const game = createGame(sanitized, gameMode);
 
   return res.status(201).json({
-    gameId,
-    players: players.map(({ id, name }) => ({ id, name })),
+    gameId: game.id,
+    players: game.players.map(({ id, name }) => ({ id, name })),
   });
 });
 
@@ -208,11 +255,9 @@ app.post('/api/games/:gameId/throw', async (req, res) => {
 
   // Validate target against the mode's allowed set
   const mode = game.gameMode || GAME_MODES.CUT_THROAT;
-  const isX01 = mode === GAME_MODES.X501 || mode === GAME_MODES.X301;
-  const isATW = mode === GAME_MODES.ATW;
-  const validTargets = isX01 ? X01_TARGETS : isATW ? ATW_TARGETS : TARGETS;
+  const handler = getModeHandler(mode);
 
-  if (t !== 0 && !validTargets.includes(t)) {
+  if (t !== 0 && !handler.targets.includes(t)) {
     return res.status(400).json({ error: 'Invalid target.' });
   }
   if (t === 25 && m === 3) {
@@ -231,35 +276,26 @@ app.post('/api/games/:gameId/throw', async (req, res) => {
     ...(p.targetIndex !== undefined ? { targetIndex: p.targetIndex } : {}),
   }));
 
-  // Process the throw based on game mode
-  let result;
-  if (mode === GAME_MODES.CRICKET) {
-    result = processThrowCricket(game.players, game.currentPlayerIndex, t, m);
-  } else if (isX01) {
-    result = processThrowX01(game.players, game.currentPlayerIndex, t, m);
-  } else if (isATW) {
-    result = processThrowATW(game.players, game.currentPlayerIndex, t, m);
-  } else {
-    // default: cutThroat
-    result = processThrow(game.players, game.currentPlayerIndex, t, m);
-  }
+  const result = handler.processThrow(game.players, game.currentPlayerIndex, t, m);
 
   game.dartsThrown += 1;
   game.currentTurnThrows.push({ target: t, multiplier: m, result, snapshot });
 
   dartsThrown.inc();
 
-  const winCheck = getWinCondition(game.players, mode);
-
-  if (winCheck.gameOver) {
-    game.gameOver = true;
-    game.winnerId = winCheck.winnerId;
-    await recordGameWin(game, winCheck.winnerId, mode);
-    activeGames.set(Math.max(0, Object.keys(games).length - 1));
+  // x01 bust: the whole turn is void – restore the score from the start of
+  // the turn and end the turn (no more darts until end-turn).
+  if (isX01Mode(mode) && result.busted) {
+    restoreSnapshot(game, game.currentTurnThrows[0].snapshot);
+    game.dartsThrown = 3;
   }
 
-  io.to(game.id).emit('gameUpdate', gameState(game));
-  return res.json(gameState(game));
+  const winCheck = handler.checkWin(game.players);
+  if (winCheck.gameOver) {
+    await finishGame(game, winCheck.winnerId);
+  }
+
+  return sendUpdate(game, res);
 });
 
 app.post('/api/games/:gameId/end-turn', (req, res) => {
@@ -284,8 +320,7 @@ app.post('/api/games/:gameId/end-turn', (req, res) => {
   game.dartsThrown = 0;
   game.currentTurnThrows = [];
 
-  io.to(game.id).emit('gameUpdate', gameState(game));
-  return res.json(gameState(game));
+  return sendUpdate(game, res);
 });
 
 app.post('/api/games/:gameId/kick', async (req, res) => {
@@ -302,25 +337,21 @@ app.post('/api/games/:gameId/kick', async (req, res) => {
   const removedIndex = game.currentPlayerIndex;
   game.players.splice(removedIndex, 1);
   game.claimedPlayerIds.delete(playerId);
-  activePlayers.dec();
 
   game.currentPlayerIndex %= game.players.length;
   game.dartsThrown = 0;
   game.currentTurnThrows = [];
 
-  const mode = game.gameMode || GAME_MODES.CUT_THROAT;
   const winCheck = game.players.length === 1
     ? { gameOver: true, winnerId: game.players[0].id }
-    : getWinCondition(game.players, mode);
+    : getModeHandler(game.gameMode).checkWin(game.players);
   if (winCheck.gameOver) {
-    game.gameOver = true;
-    game.winnerId = winCheck.winnerId;
-    await recordGameWin(game, winCheck.winnerId, mode);
-    activeGames.set(Math.max(0, Object.keys(games).length - 1));
+    await finishGame(game, winCheck.winnerId);
+  } else {
+    updateGauges();
   }
 
-  io.to(game.id).emit('gameUpdate', gameState(game));
-  return res.json(gameState(game));
+  return sendUpdate(game, res);
 });
 
 app.post('/api/games/:gameId/bounce', (req, res) => {
@@ -340,19 +371,11 @@ app.post('/api/games/:gameId/bounce', (req, res) => {
   }
 
   const lastThrow = game.currentTurnThrows.pop();
-  lastThrow.snapshot.forEach((saved) => {
-    const player = game.players.find((p) => p.id === saved.id);
-    if (!player) return;
-    player.marks = { ...saved.marks };
-    player.score = saved.score;
-    if (saved.targetIndex !== undefined) {
-      player.targetIndex = saved.targetIndex;
-    }
-  });
-  game.dartsThrown -= 1;
+  restoreSnapshot(game, lastThrow.snapshot);
+  // Recount instead of decrementing: an x01 bust forces dartsThrown to 3.
+  game.dartsThrown = game.currentTurnThrows.length;
 
-  io.to(game.id).emit('gameUpdate', gameState(game));
-  return res.json(gameState(game));
+  return sendUpdate(game, res);
 });
 
 app.post('/api/games/:gameId/undo-turn', (req, res) => {
@@ -374,15 +397,7 @@ app.post('/api/games/:gameId/undo-turn', (req, res) => {
 
   // Restore player states from the snapshot of the first throw of that turn
   if (lastTurn.throws.length > 0 && lastTurn.throws[0].snapshot) {
-    lastTurn.throws[0].snapshot.forEach((saved) => {
-      const player = game.players.find((p) => p.id === saved.id);
-      if (!player) return;
-      player.marks = { ...saved.marks };
-      player.score = saved.score;
-      if (saved.targetIndex !== undefined) {
-        player.targetIndex = saved.targetIndex;
-      }
-    });
+    restoreSnapshot(game, lastTurn.throws[0].snapshot);
   }
 
   // Move back to the previous player
@@ -396,8 +411,7 @@ app.post('/api/games/:gameId/undo-turn', (req, res) => {
   game.dartsThrown = 0;
   game.currentTurnThrows = [];
 
-  io.to(game.id).emit('gameUpdate', gameState(game));
-  return res.json(gameState(game));
+  return sendUpdate(game, res);
 });
 
 app.post('/api/games/:gameId/claim/:playerId', (req, res) => {
@@ -413,6 +427,7 @@ app.post('/api/games/:gameId/claim/:playerId', (req, res) => {
   }
 
   game.claimedPlayerIds.add(playerId);
+  game.lastActivityAt = Date.now();
   io.to(game.id).emit('gameUpdate', gameState(game));
   return res.json({ ok: true });
 });
@@ -421,43 +436,26 @@ app.post('/api/games/:gameId/reset', (req, res) => {
   const game = games[req.params.gameId];
   if (!game) return res.status(404).json({ error: 'Game not found.' });
 
-  const playerNames = game.players.map((p) => p.name);
-  const gameMode = game.gameMode || GAME_MODES.CUT_THROAT;
-  const newGameId = uuidv4();
+  // Idempotent: if several devices hit "rematch" (display + phones), they all
+  // land in the same new game instead of each creating their own.
+  const existing = game.rematchId && games[game.rematchId];
+  const newGame = existing || createGame(
+    game.players.map((p) => p.name),
+    game.gameMode || GAME_MODES.CUT_THROAT,
+  );
 
-  let players;
-  if (gameMode === GAME_MODES.X501) {
-    players = playerNames.map((name) => createPlayerX01(uuidv4(), name, 501));
-  } else if (gameMode === GAME_MODES.X301) {
-    players = playerNames.map((name) => createPlayerX01(uuidv4(), name, 301));
-  } else if (gameMode === GAME_MODES.ATW) {
-    players = playerNames.map((name) => createPlayerATW(uuidv4(), name));
-  } else {
-    players = playerNames.map((name) => createPlayer(uuidv4(), name));
+  if (!existing) {
+    game.rematchId = newGame.id;
+    game.lastActivityAt = Date.now();
+    // Notify every client still connected to the old game (display, mobiles,
+    // shared) so they all follow the rematch to the new game instead of only
+    // the device that triggered the reset.
+    io.to(game.id).emit('rematch', { newGameId: newGame.id });
   }
 
-  games[newGameId] = {
-    id: newGameId,
-    gameMode,
-    players,
-    currentPlayerIndex: 0,
-    dartsThrown: 0,
-    turnHistory: [],
-    currentTurnThrows: [],
-    claimedPlayerIds: new Set(),
-    gameOver: false,
-    winnerId: null,
-    createdAt: Date.now(),
-  };
-
-  // Notify every client still connected to the old game (display, mobiles,
-  // shared) so they all follow the rematch to the new game instead of only
-  // the device that triggered the reset.
-  io.to(game.id).emit('rematch', { newGameId });
-
   return res.status(201).json({
-    gameId: newGameId,
-    players: players.map(({ id, name }) => ({ id, name })),
+    gameId: newGame.id,
+    players: newGame.players.map(({ id, name }) => ({ id, name })),
   });
 });
 
@@ -504,39 +502,25 @@ app.get('/shared/:gameId', pageRateLimit, (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'shared.html'));
 });
 
-app.get('/api/games/:gameId/shared-qr', async (req, res) => {
+async function sendQr(req, res, pathPrefix) {
   const game = games[req.params.gameId];
   if (!game) return res.status(404).json({ error: 'Game not found.' });
 
   const proto = req.headers['x-forwarded-proto'] || req.protocol;
   const host = req.headers['x-forwarded-host'] || req.get('host');
-  const sharedUrl = proto + '://' + host + '/shared/' + req.params.gameId;
+  const url = proto + '://' + host + pathPrefix + req.params.gameId;
 
   try {
-    const svg = await QRCode.toString(sharedUrl, { type: 'svg', margin: 2, width: 250 });
+    const svg = await QRCode.toString(url, { type: 'svg', margin: 2, width: 250 });
     res.set('Content-Type', 'image/svg+xml');
-    res.send(svg);
+    return res.send(svg);
   } catch (err) {
-    res.status(500).json({ error: 'Failed to generate QR code.' });
+    return res.status(500).json({ error: 'Failed to generate QR code.' });
   }
-});
+}
 
-app.get('/api/games/:gameId/join-qr', async (req, res) => {
-  const game = games[req.params.gameId];
-  if (!game) return res.status(404).json({ error: 'Game not found.' });
-
-  const proto = req.headers['x-forwarded-proto'] || req.protocol;
-  const host = req.headers['x-forwarded-host'] || req.get('host');
-  const joinUrl = proto + '://' + host + '/join/' + req.params.gameId;
-
-  try {
-    const svg = await QRCode.toString(joinUrl, { type: 'svg', margin: 2, width: 250 });
-    res.set('Content-Type', 'image/svg+xml');
-    res.send(svg);
-  } catch (err) {
-    res.status(500).json({ error: 'Failed to generate QR code.' });
-  }
-});
+app.get('/api/games/:gameId/shared-qr', (req, res) => sendQr(req, res, '/shared/'));
+app.get('/api/games/:gameId/join-qr', (req, res) => sendQr(req, res, '/join/'));
 
 app.get('/metrics', async (req, res) => {
   res.set('Content-Type', register.contentType);
@@ -565,9 +549,7 @@ io.on('connection', (socket) => {
 
 function gameState(game) {
   const mode = game.gameMode || GAME_MODES.CUT_THROAT;
-  const isX01 = mode === GAME_MODES.X501 || mode === GAME_MODES.X301;
-  const isATW = mode === GAME_MODES.ATW;
-  const targets = isX01 ? X01_TARGETS : isATW ? ATW_TARGETS : TARGETS;
+  const { targets } = getModeHandler(mode);
 
   return {
     id: game.id,
@@ -581,6 +563,8 @@ function gameState(game) {
     winnerId: game.winnerId,
     targets,
     claimedPlayerIds: [...game.claimedPlayerIds],
+    rematchId: game.rematchId || null,
+    stats: computeStats(game),
   };
 }
 
@@ -604,4 +588,4 @@ start().catch((err) => {
   process.exit(1);
 });
 
-module.exports = { app, server, games };
+module.exports = { app, server, games, cleanupGames };

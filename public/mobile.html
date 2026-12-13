@@ -469,6 +469,13 @@
     .modal-btn-cancel:hover {
       color: #aaa;
     }
+
+    .stat-line {
+      font-size: 0.75em;
+      font-weight: 500;
+      opacity: 0.7;
+      white-space: nowrap;
+    }
   </style>
 </head>
 <body>
@@ -478,6 +485,7 @@
   <div class="header-info">
     <div class="player-name" id="player-name">Loading…</div>
     <div id="turn-status">Connecting…</div>
+    <div class="stat-line" id="my-stats"></div>
   </div>
   <div class="score-badge" id="score-badge">0 pts</div>
 </header>
@@ -603,6 +611,15 @@
     startGame();
   }
 
+  // ── In-game statistics label (server sends state.stats) ───────────────────
+  function statText(state, playerId) {
+    const s = state.stats && state.stats[playerId];
+    if (!s || !s.darts) return '';
+    if ('avg3' in s) return `Avg ${s.avg3.toFixed(1)}`;
+    if ('hitRate' in s) return `${s.hitRate}% hits`;
+    return `MPR ${s.mpr.toFixed(1)}`;
+  }
+
   function showSlotTaken() {
     document.querySelector('header').style.display = 'none';
     document.getElementById('play-area').style.display = 'none';
@@ -646,6 +663,7 @@
     }
 
     document.getElementById('player-name').textContent = me.name;
+    document.getElementById('my-stats').textContent = statText(state, me.id);
 
     // Mode-specific score badge
     const mode = state.gameMode || 'cutThroat';
@@ -666,9 +684,12 @@
     const isMyTurn = state.currentPlayerId === playerId;
     const dartsLeft = 3 - (state.dartsThrown || 0);
 
+    const busted = (state.currentTurnThrows || []).some(t => t.result && t.result.busted);
+
     if (isMyTurn) {
-      document.getElementById('turn-status').textContent =
-        `Your turn — ${dartsLeft} dart${dartsLeft !== 1 ? 's' : ''} left`;
+      document.getElementById('turn-status').textContent = busted
+        ? 'BUST — score reset, end your turn'
+        : `Your turn — ${dartsLeft} dart${dartsLeft !== 1 ? 's' : ''} left`;
       showPlayArea();
     } else {
       const current = state.players.find(p => p.id === state.currentPlayerId);

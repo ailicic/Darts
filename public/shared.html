@@ -399,6 +399,13 @@
       font-size: 1rem; font-weight: 700; cursor: pointer; transition: all 0.15s;
     }
     .btn-new-game:active { transform: scale(0.97); }
+
+    .stat-line {
+      font-size: 0.75em;
+      font-weight: 500;
+      opacity: 0.7;
+      white-space: nowrap;
+    }
   </style>
 
   <!-- ══ DevOps / observability dashboard theme — toggled by the Theme dropdown ══ -->
@@ -668,6 +675,15 @@
     }
   }
 
+  // ── In-game statistics label (server sends state.stats) ───────────────────
+  function statText(state, playerId) {
+    const s = state.stats && state.stats[playerId];
+    if (!s || !s.darts) return '';
+    if ('avg3' in s) return `Avg ${s.avg3.toFixed(1)}`;
+    if ('hitRate' in s) return `${s.hitRate}% hits`;
+    return `MPR ${s.mpr.toFixed(1)}`;
+  }
+
   function renderCricketScoreboard(state) {
     const { players, targets, currentPlayerId } = state;
     const table = document.getElementById('scoreboard-table');
@@ -675,7 +691,7 @@
     let thead = '<tr><th class="target-col">Target</th>';
     players.forEach(p => {
       const isActive = p.id === currentPlayerId;
-      thead += `<th class="player-col${isActive ? ' active-turn' : ''}">${esc(p.name)}${isActive ? ' ▶' : ''}</th>`;
+      thead += `<th class="player-col${isActive ? ' active-turn' : ''}">${esc(p.name)}${isActive ? ' ▶' : ''}<div class="stat-line">${statText(state, p.id)}</div></th>`;
     });
     thead += '</tr>';
 
@@ -717,7 +733,7 @@
       const rowStyle = isActive ? 'background:var(--card);font-weight:700;' : '';
       tbody += `<tr style="${rowStyle}">` +
         `<td style="text-align:left;padding:0.35rem 0.4rem;border:1px solid var(--border);font-size:0.85rem;">` +
-        `${esc(p.name)}${isActive ? ' ▶' : ''}</td>` +
+        `${esc(p.name)}${isActive ? ' ▶' : ''}<div class="stat-line">${statText(state, p.id)}</div></td>` +
         `<td style="padding:0.35rem 0.4rem;border:1px solid var(--border);">` +
         `<div style="display:flex;align-items:center;gap:0.3rem;">` +
         `<div style="background:#2a2a5a;border-radius:3px;height:8px;flex:1;overflow:hidden;">` +

@@ -255,8 +255,9 @@ function processThrowX01(players, currentPlayerIndex, target, multiplier) {
     return { pointsScored: 0, busted: true, miss: false, won: false };
   }
 
-  // Bust: hitting exactly 0 without a double (or double bull)
-  if (newScore === 0 && multiplier !== 2) {
+  // Bust: hitting exactly 0 without a double (or double bull),
+  // or leaving 1 (impossible to finish on a double)
+  if ((newScore === 0 && multiplier !== 2) || newScore === 1) {
     return { pointsScored: 0, busted: true, miss: false, won: false };
   }
 
@@ -328,6 +329,110 @@ function checkWinConditionATW(players) {
   return { gameOver: false, winnerId: null };
 }
 
+// ══════════════════════════════════════════════════════════════════════════════
+// Mode registry – single place that maps a game mode to its rules.
+// ══════════════════════════════════════════════════════════════════════════════
+
+const MODE_HANDLERS = {
+  [GAME_MODES.CUT_THROAT]: {
+    targets: TARGETS,
+    createPlayer: (id, name) => createPlayer(id, name),
+    processThrow: processThrow,
+    checkWin: checkWinCondition,
+  },
+  [GAME_MODES.CRICKET]: {
+    targets: TARGETS,
+    createPlayer: (id, name) => createPlayer(id, name),
+    processThrow: processThrowCricket,
+    checkWin: checkWinConditionCricket,
+  },
+  [GAME_MODES.X501]: {
+    targets: X01_TARGETS,
+    createPlayer: (id, name) => createPlayerX01(id, name, 501),
+    processThrow: processThrowX01,
+    checkWin: checkWinConditionX01,
+  },
+  [GAME_MODES.X301]: {
+    targets: X01_TARGETS,
+    createPlayer: (id, name) => createPlayerX01(id, name, 301),
+    processThrow: processThrowX01,
+    checkWin: checkWinConditionX01,
+  },
+  [GAME_MODES.ATW]: {
+    targets: ATW_TARGETS,
+    createPlayer: (id, name) => createPlayerATW(id, name),
+    processThrow: processThrowATW,
+    checkWin: checkWinConditionATW,
+  },
+};
+
+/** Return the rule set for a mode (defaults to Cut Throat). */
+function getModeHandler(gameMode) {
+  return MODE_HANDLERS[gameMode] || MODE_HANDLERS[GAME_MODES.CUT_THROAT];
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// In-game statistics
+// Derived purely from the throw history, so bounce/undo automatically
+// keep the numbers correct.
+// ══════════════════════════════════════════════════════════════════════════════
+
+const round1 = (n) => Math.round(n * 10) / 10;
+
+/**
+ * Compute per-player statistics for a game.
+ *
+ * - all modes : darts thrown
+ * - x01       : avg3   – average points per 3 darts (busted turns score 0)
+ * - cricket / cutThroat : mpr – marks per round (3 darts)
+ * - atw       : hitRate – % of darts that hit the required target
+ *
+ * @param {{ gameMode: string, players: object[], turnHistory: object[],
+ *           currentTurnThrows: object[], currentPlayerIndex: number }} game
+ * @returns {{ [playerId: string]: object }}
+ */
+function computeStats(game) {
+  const mode = game.gameMode || GAME_MODES.CUT_THROAT;
+  const isX01 = mode === GAME_MODES.X501 || mode === GAME_MODES.X301;
+  const isATW = mode === GAME_MODES.ATW;
+
+  const acc = {};
+  game.players.forEach((p) => { acc[p.id] = { darts: 0, total: 0 }; });
+
+  const addTurn = (playerId, throws) => {
+    const a = acc[playerId];
+    if (!a || !throws) return;
+    const busted = throws.some((t) => t.result && t.result.busted);
+    throws.forEach((t) => {
+      a.darts += 1;
+      const r = t.result || {};
+      if (isX01) {
+        if (!busted) a.total += r.pointsScored || 0;
+      } else if (isATW) {
+        if (r.hit) a.total += 1;
+      } else {
+        a.total += r.marksAdded || 0;
+      }
+    });
+  };
+
+  (game.turnHistory || []).forEach((turn) => addTurn(turn.playerId, turn.throws));
+  const current = game.players[game.currentPlayerIndex];
+  if (current) addTurn(current.id, game.currentTurnThrows);
+
+  const stats = {};
+  Object.entries(acc).forEach(([id, { darts, total }]) => {
+    if (isX01) {
+      stats[id] = { darts, avg3: darts ? round1((total / darts) * 3) : 0 };
+    } else if (isATW) {
+      stats[id] = { darts, hitRate: darts ? Math.round((total / darts) * 100) : 0 };
+    } else {
+      stats[id] = { darts, mpr: darts ? round1((total / darts) * 3) : 0 };
+    }
+  });
+  return stats;
+}
+
 module.exports = {
   // Constants
   GAME_MODES,
@@ -355,4 +460,9 @@ module.exports = {
   createPlayerATW,
   processThrowATW,
   checkWinConditionATW,
+
+  // Mode registry & stats
+  MODE_HANDLERS,
+  getModeHandler,
+  computeStats,
 };
