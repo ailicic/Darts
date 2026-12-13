@@ -468,6 +468,13 @@
       pointer-events: none;
       z-index: 50;
     }
+
+    .stat-line {
+      font-size: 0.75em;
+      font-weight: 500;
+      opacity: 0.7;
+      white-space: nowrap;
+    }
   </style>
 
   <!-- ══ DevOps / observability dashboard theme — toggled by the Theme dropdown (default = off) ══ -->
@@ -937,6 +944,15 @@
     renderFeed(state);
   }
 
+  // ── In-game statistics label (server sends state.stats) ───────────────────
+  function statText(state, playerId) {
+    const s = state.stats && state.stats[playerId];
+    if (!s || !s.darts) return '';
+    if ('avg3' in s) return `Avg ${s.avg3.toFixed(1)}`;
+    if ('hitRate' in s) return `${s.hitRate}% hits`;
+    return `MPR ${s.mpr.toFixed(1)}`;
+  }
+
   function renderCricketScoreboard(state) {
     const targets = state.targets;
     const players = state.players;
@@ -950,6 +966,7 @@
                 <th class="player-header">
                   ${esc(p.name)}
                   ${p.id === state.currentPlayerId ? '<span class="current-turn-badge">▶ Turn</span>' : ''}
+                  <div class="stat-line">${statText(state, p.id)}</div>
                 </th>
               `).join('')}
             </tr>
@@ -985,14 +1002,13 @@
               <th class="target-col">Player</th>
               <th style="text-align:center;">Remaining</th>
               <th style="text-align:center;">Darts</th>
+              <th style="text-align:center;">Avg</th>
             </tr>
           </thead>
           <tbody>
             ${players.map(p => {
               const isCurrent = p.id === state.currentPlayerId;
-              const dartsUsed = state.turnHistory
-                ? state.turnHistory.filter(t => t.playerId === p.id).reduce((n, t) => n + t.throws.length, 0)
-                : 0;
+              const stats = (state.stats && state.stats[p.id]) || { darts: 0, avg3: 0 };
               return `
                 <tr class="${isCurrent ? 'score-row' : ''}">
                   <td class="target-col" style="text-align:left;">
@@ -1003,7 +1019,10 @@
                     ${p.score}
                   </td>
                   <td style="text-align:center;color:#a0a0d0;">
-                    ${dartsUsed}
+                    ${stats.darts}
+                  </td>
+                  <td style="text-align:center;color:#a0a0d0;">
+                    ${stats.darts ? stats.avg3.toFixed(1) : '–'}
                   </td>
                 </tr>
               `;
@@ -1038,6 +1057,7 @@
                   <td style="text-align:left;padding:0.65rem 0.9rem;border:1px solid #2a2a5a;">
                     ${esc(p.name)}
                     ${isCurrent ? '<span class="current-turn-badge">▶ Turn</span>' : ''}
+                    <div class="stat-line">${statText(state, p.id)}</div>
                   </td>
                   <td style="text-align:center;">
                     <div style="display:flex;align-items:center;gap:0.5rem;justify-content:center;">
@@ -1087,6 +1107,9 @@
     const { target, multiplier, result } = throwData;
     if (result.miss || target === 0) {
       return `<span class="throw-chip miss">❌ ${esc(playerName)} missed</span>`;
+    }
+    if (result.busted) {
+      return `<span class="throw-chip miss">💥 ${esc(playerName)} BUST</span>`;
     }
     const label = target === 25 ? 'Bull' : target;
     const mul = multiplier === 3 ? 'T' : multiplier === 2 ? 'D' : 'S';
