@@ -210,13 +210,13 @@
       color: var(--green-text);
     }
 
-    .target-btn.miss-btn {
+    .target-btn.kick-btn {
       background: #1a0a0a;
       border-color: #4a2a2a;
       color: var(--red);
     }
 
-    .target-btn.miss-btn.selected {
+    .target-btn.kick-btn:active {
       border-color: var(--red);
       background: rgba(233,69,96,0.2);
     }
@@ -516,8 +516,8 @@
     }
     .target-btn .marks-indicator { color: var(--d-muted) !important; font-family: var(--mono) !important; }
     .target-btn.closed .marks-indicator { color: var(--d-green) !important; }
-    .target-btn.miss-btn { background: rgba(248,81,73,0.06) !important; border-color: rgba(248,81,73,0.3) !important; color: var(--d-red) !important; }
-    .target-btn.miss-btn.selected { border-color: var(--d-red) !important; background: rgba(248,81,73,0.15) !important; }
+    .target-btn.kick-btn { background: rgba(248,81,73,0.06) !important; border-color: rgba(248,81,73,0.3) !important; color: var(--d-red) !important; }
+    .target-btn.kick-btn:active { border-color: var(--d-red) !important; background: rgba(248,81,73,0.15) !important; }
 
     .mul-btn {
       background: var(--d-panel) !important;
@@ -781,12 +781,36 @@
       });
     }
 
-    const missBtn = document.createElement('button');
-    missBtn.className = 'target-btn miss-btn' + (selectedTarget === 0 ? ' selected' : '');
-    missBtn.dataset.target = '0';
-    missBtn.innerHTML = '<span>Miss</span><span class="marks-indicator">❌</span>';
-    missBtn.addEventListener('click', () => selectTarget(0));
-    grid.appendChild(missBtn);
+    const kickBtn = document.createElement('button');
+    kickBtn.className = 'target-btn kick-btn';
+    kickBtn.type = 'button';
+    kickBtn.textContent = 'Kick Player';
+    kickBtn.addEventListener('click', kickCurrentPlayer);
+    grid.appendChild(kickBtn);
+  }
+
+  async function kickCurrentPlayer() {
+    const currentPlayer = gameState?.players.find(p => p.id === gameState.currentPlayerId);
+    if (!currentPlayer || gameState.gameOver) return;
+    if (!confirm(`Kick ${currentPlayer.name} from this game?`)) return;
+
+    try {
+      const res = await fetch(`/api/games/${gameId}/kick`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ playerId: currentPlayer.id }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Could not kick player.');
+        return;
+      }
+      pendingThrows = [];
+      updateSlots();
+      applyState(data);
+    } catch {
+      showToast('Network error.');
+    }
   }
 
   function selectTarget(t) {
